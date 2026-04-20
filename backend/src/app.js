@@ -4,41 +4,51 @@
 
 require("dotenv").config();
 
-const express      = require("express");
-const cors         = require("cors");
-const helmet       = require("helmet");
-const compression  = require("compression");
-const morgan       = require("morgan");
-const rateLimit    = require("express-rate-limit");
+const express     = require("express");
+const cors        = require("cors");
+const helmet      = require("helmet");
+const compression = require("compression");
+const morgan      = require("morgan");
+const rateLimit   = require("express-rate-limit");
 
 const logger       = require("./config/logger");
 const errorHandler = require("./middleware/errorHandler");
 const notFound     = require("./middleware/notFound");
 
 // ── Route Imports ────────────────────────────────────────────
-const authRoutes             = require("./routes/auth.routes");
-const googleAuthRoutes       = require("./routes/googleAuth.routes");
-const userRoutes             = require("./routes/user.routes");
-const resumeRoutes           = require("./routes/resume.routes");
-const scoreRoutes            = require("./routes/score.routes");
-const agentRoutes            = require("./routes/agent.routes");
-const healthRoutes           = require("./routes/health.routes");
-const interviewRoutes        = require("./routes/interview.routes");
-const jobMatchRoutes         = require("./routes/jobMatch.routes");
-const profileRoutes          = require("./routes/profile.routes");
-const resumeBuilderRoutes    = require("./routes/resumeBuilder.routes");
-const jobApplicationRoutes   = require("./routes/jobApplication.routes");
-const adminRoutes            = require("./routes/admin.routes");
+const authRoutes           = require("./routes/auth.routes");
+const googleAuthRoutes     = require("./routes/googleAuth.routes");
+const userRoutes           = require("./routes/user.routes");
+const resumeRoutes         = require("./routes/resume.routes");
+const scoreRoutes          = require("./routes/score.routes");
+const agentRoutes          = require("./routes/agent.routes");
+const healthRoutes         = require("./routes/health.routes");
+const interviewRoutes      = require("./routes/interview.routes");
+const jobMatchRoutes       = require("./routes/jobMatch.routes");
+const profileRoutes        = require("./routes/profile.routes");
+const resumeBuilderRoutes  = require("./routes/resumeBuilder.routes");
+const jobApplicationRoutes = require("./routes/jobApplication.routes");
+const adminRoutes          = require("./routes/admin.routes");
 
 const app = express();
 
-app.use(helmet());
+// ── Fix 1: COOP header BEFORE helmet so it isn't overwritten ─
+// Needed for Google OAuth popup — allows window.closed checks
+app.use((req, res, next) => {
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
+  next();
+});
+
+// ── Fix 2: Disable helmet's COOP so it doesn't override ours ─
+app.use(
+  helmet({
+    crossOriginOpenerPolicy: false, // we set this manually above
+  })
+);
+
 app.use(compression());
 
 // ── CORS ─────────────────────────────────────────────────────
-// FIX: read CLIENT_URL inside the callback so it's always fresh —
-// building the array at module load time meant CLIENT_URL was
-// undefined if the env var wasn't set before the first require().
 const STATIC_ORIGINS = [
   "http://localhost:5173",
   "http://localhost:3000",
@@ -46,34 +56,46 @@ const STATIC_ORIGINS = [
   "http://127.0.0.1:3000",
 ];
 
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
+const corsOptions = {
+  origin: (origin, callback) => {
+    // Allow server-to-server / curl requests (no Origin header)
+    if (!origin) return callback(null, true);
 
-      const allowed = [
-        ...STATIC_ORIGINS,
-        process.env.CLIENT_URL,   // read fresh on every request
-      ].filter(Boolean);
+    // Fix 3: Include CLIENT_URL (prod) + CLIENT_URL_PROD (fallback)
+    // Set both in your Render dashboard:
+    //   CLIENT_URL=https://vidya-mitra-opal.vercel.app
+    //   CLIENT_URL_PROD=https://vidya-mitra-opal.vercel.app
+    const allowed = [
+      ...STATIC_ORIGINS,
+      process.env.CLIENT_URL,      // primary — read fresh every request
+      process.env.CLIENT_URL_PROD, // fallback production URL
+    ].filter(Boolean);
 
-      if (allowed.includes(origin)) return callback(null, true);
+    if (allowed.includes(origin)) return callback(null, true);
 
-      logger.warn(`CORS blocked: ${origin} | allowed: ${allowed.join(", ")}`);
-      callback(new Error(`CORS blocked: ${origin}`));
-    },
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-  })
-);
+    logger.warn(`CORS blocked: ${origin} | allowed: ${allowed.join(", ")}`);
+    callback(new Error(`CORS blocked: ${origin}`));
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+};
 
-// ── Rate limiting ─────────────────────────────────────────────
+app.use(cors(corsOptions));
+
+// Fix 4: Explicitly respond to all OPTIONS preflight requests
+app.options("*", cors(corsOptions));
+
+// ── Rate Limiting ─────────────────────────────────────────────
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: process.env.NODE_ENV === "production" ? 100 : 1000,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { success: false, message: "Too many requests, please try again later." },
+  message: {
+    success: false,
+    message: "Too many requests, please try again later.",
+  },
 });
 app.use("/api/", limiter);
 
@@ -82,15 +104,20 @@ const authLimiter = rateLimit({
   max: process.env.NODE_ENV === "production" ? 20 : 500,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { success: false, message: "Too many login attempts. Try again in 15 minutes." },
+  message: {
+    success: false,
+    message: "Too many login attempts. Try again in 15 minutes.",
+  },
 });
 app.use("/api/auth/login",    authLimiter);
 app.use("/api/auth/register", authLimiter);
 app.use("/api/auth/google",   authLimiter);
 
+// ── Body Parsers ──────────────────────────────────────────────
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
+// ── HTTP Request Logging ──────────────────────────────────────
 app.use(
   morgan("combined", {
     stream: { write: (msg) => logger.info(msg.trim()) },
@@ -113,6 +140,7 @@ app.use("/api/builder",              resumeBuilderRoutes);
 app.use("/api/tracker/applications", jobApplicationRoutes);
 app.use("/api/admin",                adminRoutes);
 
+// ── Base Routes ───────────────────────────────────────────────
 app.get("/", (req, res) => {
   res.json({
     success: true,
@@ -122,10 +150,9 @@ app.get("/", (req, res) => {
   });
 });
 
-app.get("/favicon.ico", (req, res) => {
-  res.status(204).end();
-});
+app.get("/favicon.ico", (req, res) => res.status(204).end());
 
+// ── Error Handling ────────────────────────────────────────────
 app.use(notFound);
 app.use(errorHandler);
 
